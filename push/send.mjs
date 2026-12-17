@@ -7,7 +7,7 @@ const SPACE = process.env.SPACE_KEY;
 if (!SPACE) { console.log('SPACE_KEY secret is missing'); process.exit(1); }
 const API = 'AIzaSyANB43nRfOpwnWtb398e6Od-kWvkVZjbN8';
 const BASE = `https://firestore.googleapis.com/v1/projects/insurance-tasks/databases/(default)/documents/spaces/${SPACE}/tasks`;
-const RUN_FOR = +(process.env.RUN_FOR_SEC || 270) * 1000, EVERY = 20000, BACK = 2 * 3600e3, NO_TIME = '09:00';
+const RUN_FOR = +(process.env.RUN_FOR_SEC || 1740) * 1000, READ = 30000, BACK = 2 * 3600e3, NO_TIME = '09:00';
 const DRY = !!process.env.DRY;
 const SHUT = { claim: ['paid', 'no', 'done'], service: ['done'] };
 
@@ -21,15 +21,16 @@ const val = v => v == null ? undefined : 'stringValue' in v ? v.stringValue : 'i
   : 'booleanValue' in v ? v.booleanValue : 'nullValue' in v ? null : 'arrayValue' in v ? (v.arrayValue.values || []).map(val)
   : 'mapValue' in v ? obj(v.mapValue.fields) : undefined;
 const obj = f => Object.fromEntries(Object.entries(f || {}).map(([k, v]) => [k, val(v)]));
-async function list(col) {
-  const out = []; let page = '';
-  do {
-    const r = await fetch(`${BASE.replace(/tasks$/, col)}?key=${API}&pageSize=300${page ? '&pageToken=' + page : ''}`);
-    if (!r.ok) throw new Error(`read ${col}: ${r.status}`);
-    const j = await r.json(); page = j.nextPageToken || '';
-    for (const x of j.documents || []) out.push({ ...obj(x.fields), id: x.name.split('/').pop() });
-  } while (page);
-  return out;
+async function query(field, values) {
+  const r = await fetch(`${BASE.replace(/\/tasks$/, '')}:runQuery?key=${API}`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ structuredQuery: { from: [{ collectionId: 'tasks' }], where: { fieldFilter: { field: { fieldPath: field }, op: 'IN', value: { arrayValue: { values: values.map(v => ({ stringValue: v })) } } } } } }) });
+  if (!r.ok) throw new Error(`read tasks: ${r.status}`);
+  return (await r.json()).filter(x => x.document).map(x => ({ ...obj(x.document.fields), id: x.document.name.split('/').pop() }));
+}
+async function clientName(cid) {
+  if (!cid) return '';
+  const r = await fetch(`${BASE.replace(/tasks$/, 'clients')}/${cid}?key=${API}`);
+  return r.ok ? obj((await r.json()).fields).name || '' : '';
 }
 const saveSent = sent => fetch(`${BASE}/push-sent?key=${API}`, { method: 'PATCH', headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ fields: { kind: { stringValue: 'pushlog' }, sent: { mapValue: { fields: Object.fromEntries(Object.entries(sent).map(([k, v]) => [k, { stringValue: v }])) } } } }) });
@@ -42,25 +43,31 @@ function at(day, hm) {
   return guess - off(guess - off(guess));
 }
 
-async function tick() {
-  const [all, clients] = await Promise.all([list('tasks'), list('clients')]);
-  const subs = all.filter(t => t.kind === 'push' && t.sub), sent = all.find(t => t.id === 'push-sent')?.sent || {};
-  const now = Date.now(), due = [];
-  for (const t of all) {
-    if (!SHUT[t.kind] || !t.due || SHUT[t.kind].includes(t.stage)) continue;
-    const mark = `${t.due} ${t.time || NO_TIME}`, when = at(t.due, t.time || NO_TIME);
-    if (sent[t.id] === mark || when > now || now - when > BACK) continue;
-    due.push({ t, mark });
-  }
+const dayIL = t => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date(t));
+let tasks = [], subs = [], sent = {};
+// Reads only today's and yesterday's tasks, plus the phones list, to keep reads low.
+async function refresh() {
+  const now = Date.now();
+  const [ts, meta] = await Promise.all([query('due', [dayIL(now), dayIL(now - 864e5)]), query('kind', ['push', 'pushlog'])]);
+  tasks = ts.filter(t => SHUT[t.kind] && t.due && !SHUT[t.kind].includes(t.stage))
+    .map(t => ({ t, mark: `${t.due} ${t.time || NO_TIME}`, when: at(t.due, t.time || NO_TIME) }));
+  subs = meta.filter(t => t.kind === 'push' && t.sub);
+  sent = meta.find(t => t.id === 'push-sent')?.sent || {};
+  for (const k of Object.keys(sent)) if (!ts.some(t => t.id === k)) delete sent[k];
+}
+const waiting = () => tasks.filter(x => sent[x.t.id] !== x.mark && Date.now() - x.when <= BACK);
+
+async function sendDue() {
+  const now = Date.now(), due = waiting().filter(x => x.when <= now);
   if (!due.length || !subs.length) return;
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date());
+  const today = dayIL(now);
   for (const { t, mark } of due) {
-    const c = clients.find(c => c.id === t.cid), name = c?.name || t.title || t.type || 'משימה';
+    const name = (await clientName(t.cid)) || t.title || t.type || 'משימה';
     const body = [t.kind === 'claim' ? 'תביעה' : 'שוטף', name !== t.type && t.type, t.title && t.title !== name && t.title, (t.due === today ? 'היום' : t.due.split('-').reverse().map(Number).join('.')) + (t.time ? ' ב-' + t.time : '')].filter(Boolean).join(' · ');
     const msg = JSON.stringify({ title: (t.urgent ? 'דחוף: ' : '') + name, body, tag: t.id });
-    if (DRY) { console.log('would send', mark, msg, 'to', subs.length, 'phones'); continue; }
-    for (const s of subs) {
-      try { await webpush.sendNotification(JSON.parse(s.sub), msg, { TTL: 6 * 3600, urgency: 'high' }); console.log('sent', t.id, 'to', s.id); }
+    if (DRY) { console.log('would send', mark, msg, 'to', subs.length, 'phones'); sent[t.id] = mark; continue; }
+    for (const s of [...subs]) {
+      try { await webpush.sendNotification(JSON.parse(s.sub), msg, { TTL: 6 * 3600, urgency: 'high' }); console.log(new Date().toISOString(), 'sent', t.id, 'to', s.id); }
       catch (e) {
         console.log('failed', t.id, s.id, e.statusCode);
         if (e.statusCode === 404 || e.statusCode === 410) { await fetch(`${BASE}/${s.id}?key=${API}`, { method: 'DELETE' }); subs.splice(subs.indexOf(s), 1); }
@@ -69,14 +76,17 @@ async function tick() {
     sent[t.id] = mark;
   }
   if (DRY) return;
-  // keep the log small: only tasks that still exist
-  for (const k of Object.keys(sent)) if (!all.some(t => t.id === k)) delete sent[k];
   const r = await saveSent(sent); if (!r.ok) console.log('could not save sent log', r.status);
 }
 
-const start = Date.now();
-while (true) {
-  try { await tick(); } catch (e) { console.log('error', e.message); }
-  if (Date.now() - start + EVERY > RUN_FOR) break;
-  await new Promise(r => setTimeout(r, EVERY));
+// Re-reads the site every READ ms, and in between wakes up exactly when the next task is due.
+const start = Date.now(), sleep = ms => new Promise(r => setTimeout(r, Math.max(0, ms)));
+let nextRead = 0;
+while (Date.now() - start < RUN_FOR) {
+  try {
+    if (Date.now() >= nextRead) { await refresh(); nextRead = Date.now() + READ; }
+    await sendDue();
+  } catch (e) { console.log('error', e.message); nextRead = Date.now() + 5000; }
+  const soon = waiting().map(x => x.when).filter(w => w > Date.now());
+  await sleep(Math.min(nextRead, start + RUN_FOR, ...soon) - Date.now());
 }
