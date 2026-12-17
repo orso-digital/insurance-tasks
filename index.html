@@ -9,6 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="תביעות ולקוחות">
 <link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.png">
 
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -86,7 +87,8 @@ h1{font-size:clamp(38px,5vw,60px);line-height:1.08;font-weight:600;margin-top:22
 .people{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:12px}
 .trips{display:grid}.trips button{display:block;width:100%;text-align:start;background:none;box-shadow:none;border-bottom:1px solid var(--line);border-radius:0;padding:11px 6px;font-weight:400}.trips b{display:block;font-weight:600}.trips .mut{display:block}aside .mut{padding-inline:6px}aside button .mut{padding:0}
 </style>
-<main class="wrap"><p id="net" role="status" hidden></p><div class="bar">
+<main class="wrap"><p id="net" role="status" hidden></p><div id="pushbar" class="glass" hidden><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15.5V10a5 5 0 0 1 10 0v5.5l1.5 1.5h-13zM9.2 19a2 2 0 0 0 3.6 0"/></svg><span>התראה לטלפון בשעה של כל משימה</span><button class="go" id="pushb">הפעלה</button><p id="pushs" role="status" hidden></p></div>
+<style>#pushbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;border-radius:26px;padding:10px 10px 10px 16px;margin-top:16px;max-width:620px}#pushbar[hidden]{display:none}#pushbar>span{flex:1 1 160px;font-weight:500}#pushbar svg{flex:none}#pushs{flex-basis:100%;color:#e2e2e4;font-size:15px;padding-inline:4px}#pushs[hidden]{display:none}</style><div class="bar">
 <input type="search" id="q" placeholder="חיפוש שם, טלפון או פוליסה" aria-label="חיפוש" hidden>
 <select id="ftype" aria-label="סינון לפי סוג"></select>
 <button id="newC" data-act="newclient">לקוח חדש</button>
@@ -1723,4 +1725,41 @@ window.claude?.hot?.ready?window.claude.hot.ready(start):start(window.claude?.ho
  const sub=(col,set)=>db.collection(col).onSnapshot(s=>{set(s.docs.map(d=>({...d.data(),id:d.id})));got[col]=1;if(got.clients&&got.tasks){clearTimeout(t);fail=''}render()},()=>no('אין גישה לנתונים. כדאי לבדוק שפתחת את הקישור המלא.'));
  sub('clients',a=>clients=a);sub('tasks',a=>tasks=a.filter(t=>K[t.kind]));
 })();
-}</script></body></html>
+}</script>
+<script>/* phone reminders: the site asks once, then a server job sends a reminder at each task's time */
+(()=>{
+ const VAPID='BIYzuXuITDaB6_VgTzrKJp5n9UWGWIjjluhGno3VnlVp5hZ-Uhp6pC-2t5ssUrPlvSVU-azNtu02fv4UIH5fajQ';
+ const b=document.getElementById('pushb'),bar=document.getElementById('pushbar'),say=t=>{const s=document.getElementById('pushs');if(s){s.textContent=t;s.hidden=!t}};
+ if(!b||!bar)return;
+ const ios=/iP(hone|ad|od)/.test(navigator.userAgent),home=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+ const can='serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+ const key=s=>{const p=(s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/'),r=atob(p);return Uint8Array.from(r,c=>c.charCodeAt(0))};
+ const reg=can?navigator.serviceWorker.register('sw.js').catch(()=>null):null;
+ async function save(sub){
+  const db=await window.claude?.use('db');if(!db)throw new Error('db');
+  const h=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(sub.endpoint)))].slice(0,12).map(x=>x.toString(16).padStart(2,'0')).join('');
+  await db.doc('tasks/push-'+h).set({kind:'push',sub:JSON.stringify(sub),who:window.ME||'',created:Date.now()});
+ }
+ const on=v=>{b.dataset.on=v?'1':'';bar.hidden=!!v};
+ (async()=>{
+  if(!can){if(ios&&!home)bar.hidden=false;return}
+  if(Notification.permission!=='granted')return on(false);
+  if(!await reg)return on(false);const s=await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+  if(s){on(true);save(s).catch(()=>{})}else on(false);
+ })();
+ b.addEventListener('click',async()=>{
+  if(!can){say(ios?'כדי לקבל התראות צריך לפתוח את האתר מהאייקון במסך הבית. אם הוא כבר שם ועדיין לא עובד, כדאי למחוק את האייקון ולהוסיף אותו שוב מ-Safari.':'הדפדפן הזה לא תומך בהתראות.');return}
+  if(b.dataset.on){say('ההתראות פעילות במכשיר הזה. תקבל התראה בשעה של כל משימה פתוחה, ובמשימה בלי שעה ב-9:00 בבוקר.');return}
+  try{
+   const p=await Notification.requestPermission();
+   if(p!=='granted'){say('ההתראות לא אושרו. אפשר להפעיל אותן בהגדרות של הטלפון, תחת התראות.');return}
+   const w=await navigator.serviceWorker.ready;
+   const s=await w.pushManager.getSubscription()||await w.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key(VAPID)});
+   await save(s);on(true);
+   w.showNotification('ההתראות הופעלו',{body:'מעכשיו תקבל כאן התראה בשעה של כל משימה.',icon:'icon.png',lang:'he',dir:'rtl'});
+   
+  }catch(e){say('לא הצלחתי להפעיל את ההתראות. כדאי לנסות שוב בעוד רגע.')}
+ });
+})();
+</script>
+</body></html>

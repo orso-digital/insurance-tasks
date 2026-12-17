@@ -1,0 +1,10 @@
+{
+  "name": "ניהול תביעות ולקוחות",
+  "short_name": "תביעות ולקוחות",
+  "lang": "he",
+  "dir": "rtl",
+  "display": "standalone",
+  "background_color": "#050506",
+  "theme_color": "#070607",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }]
+}
