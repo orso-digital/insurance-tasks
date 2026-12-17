@@ -1,13 +1,14 @@
 name: התראות לטלפון
 on:
   schedule:
-    - cron: '1-59/5 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 concurrency:
   group: push
   cancel-in-progress: false
 permissions:
   contents: read
+  actions: write
 jobs:
   send:
     runs-on: ubuntu-latest
@@ -23,3 +24,12 @@ jobs:
         working-directory: push
         env:
           SPACE_KEY: ${{ secrets.SPACE_KEY }}
+      # Start the next run right away, so sending never stops even if GitHub's timer is late.
+      - name: Start the next run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          waiting=$(gh api "repos/${{ github.repository }}/actions/workflows/push.yml/runs?status=queued" --jq '.total_count')
+          waiting2=$(gh api "repos/${{ github.repository }}/actions/workflows/push.yml/runs?status=pending" --jq '.total_count')
+          if [ "$waiting" = 0 ] && [ "$waiting2" = 0 ]; then gh workflow run push.yml --ref main -R ${{ github.repository }}; fi
